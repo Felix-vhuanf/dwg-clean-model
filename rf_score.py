@@ -2,8 +2,7 @@
 import math,re,json,csv
 from collections import Counter,defaultdict
 from pathlib import Path
-from shapely import Point
-from radio import RF,mid
+from rf_symbols import RF,mid
 from layers import device
 from rf_features import style,handle
 from rf_topology import network

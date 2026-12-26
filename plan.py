@@ -1,52 +1,66 @@
 """Model-space classifier and mm geometry. No CAD automation in this module."""
 import math, re, csv
 from collections import Counter,defaultdict
-from pathlib import Path
+from pathlib import Path as Path
 import numpy as np
 import shapely as g
 from shapely import LineString,Point,Polygon,box,STRtree
-from shapely.affinity import translate
+from dataclasses import dataclass, field
 from output import export
 from cad_data import read_rows, settings
 
 from layers import DEV, layer, short, device
-from geometry import parts, merged, contours
+from geometry import parts as parts, merged, contours
 
 from walls import recover_walls,hatched_profiles,wall_model
 from outline import ground
-from review import review_layer,transport
+from review import ReviewDraft, review_layer, select_source, transport
+from radio import detect
+from rf_symbols import TRAY, angle, encode_ports, mid
+from routing import propose
 
-def clean(raw,out,cfg):
-    cfg=settings(cfg)
-    rows=read_rows(raw)
-    unit=rows[0][1]
-    warnings=[]; stat=Counter(); audit=Counter()
-    if unit!='Millimeters':warnings.append('原图未标单位，按毫米处理。')
-    lm=cfg['图层映射']
-    bm=cfg['块名映射']
-    window=box(*cfg['范围毫米']) if cfg['范围毫米'] else None
-    unknown=[]; source=[]; kept=[]
-    normalized=any(x[0]=='C' and (short(x[2])=='wall_profile' or x[2].lower().startswith('rv_')) for x in rows)
-    cfg=dict(cfg,signs=[])
-    review=[];texts=[];labels=[];block_review={};names={};reviewed={}
-    extras={n.lower() for n in cfg.get('额外审核图层',[])}
-    inherited={}; lines=defaultdict(list);dev=[];hatches=[]
-    from radio import detect,mid,angle,TRAY
-    # Excluded blocks must not re-enter via mixed-layer recovery or tray routing.
-    blocked=set()
-    filtered=[rows[0]]
-    for row in rows[1:-1]:
-        if row[0] in ('C','T','B','P','H'):
-            name=row[2].lower()
-            excluded=(row[1] in blocked or lm.get(name)=='-' or
-                      (row[0]=='B' and bm.get(row[4].lower())=='-'))
-            if excluded:
-                if row[0]=='B':blocked.add(row[3])
-                stat['显式排除']+=1
-                continue
-        filtered.append(row)
-    rows=[*filtered,rows[-1]]
-    radio=detect(rows,cfg,window)
+@dataclass
+class Drawing:
+    lines: dict = field(default_factory=lambda: defaultdict(list))
+    source: list = field(default_factory=list)
+    unknown: list = field(default_factory=list)
+    kept: list = field(default_factory=list)
+    reviewed: dict = field(default_factory=dict)
+    devices: list = field(default_factory=list)
+    hatches: list = field(default_factory=list)
+    labels: list = field(default_factory=list)
+    signs: list = field(default_factory=list)
+    recovered: set = field(default_factory=set)
+    stat: Counter = field(default_factory=Counter)
+    warnings: list = field(default_factory=list)
+
+
+def clean(raw, out, cfg):
+    cfg = settings(cfg)
+    drawing, draft = Drawing(), ReviewDraft()
+    window = box(*cfg['范围毫米']) if cfg['范围毫米'] else None
+    rows = select_source(read_rows(raw), cfg, window, draft, drawing.stat)
+    if rows[0][1] != 'Millimeters':
+        drawing.warnings.append('原图未标单位，按毫米处理。')
+    radio = detect(rows, cfg, window)
+    classify_rows(rows, out, cfg, window, radio, drawing, draft)
+    shapes, extent, mode, guess = structure(cfg, window, drawing, draft)
+    cables, devices = communications(rows, cfg, window, radio, drawing, draft, extent, shapes['dm'])
+    write_audit(out, cfg, drawing, radio, cables, devices)
+    return export(out, cfg, shapes, cables, devices, drawing.stat, drawing.warnings,
+                  mode, guess, draft=draft, flights=draft.flights)
+
+
+def classify_rows(rows, out, cfg, window, radio, drawing, draft):
+    audit = Counter()
+    stat, warnings = drawing.stat, drawing.warnings
+    source, unknown, reviewed = drawing.source, drawing.unknown, drawing.reviewed
+    dev, hatches, lines = drawing.devices, drawing.hatches, drawing.lines
+    review, texts, labels = draft.curves, draft.texts, drawing.labels
+    lm, bm = cfg['图层映射'], cfg['块名映射']
+    normalized = any(x[0]=='C' and short(x[2])=='wall_profile' for x in rows)
+    block_review, names, inherited = {}, {}, {}
+    extras = {n.lower() for n in cfg.get('额外审核图层', [])}
     direction_blocks=defaultdict(list)
     for i,row in enumerate(rows):
         if row[0]=='C' and row[1]!='0':direction_blocks[row[1]].append((i,row))
@@ -67,7 +81,6 @@ def clean(raw,out,cfg):
         rv=block_review.get(par) or review_layer(ln)
         if normalized and ln.upper() in ('STAIR','ESCALATOR','ELEVATOR'):rv=''
         if ln.lower() in extras and not rv:rv='RV_MISC'
-        if ln.lower().startswith('rv_') and ln.lower() not in lm:cat='-'
         if ln.lower() in mixed and ln.lower() not in lm and kind in ('C','T') and cat not in ('KX',*DEV):
             rv='RV_OTHER'
         if cat=='KX' and TRAY.search(ln) and ln.lower() not in lm:
@@ -108,7 +121,7 @@ def clean(raw,out,cfg):
         if kind=='T':
             x,y,h,a=map(float,row[3:7]);txt=row[7]
             if window is not None and not window.covers(Point(x,y)):continue
-            if txt.strip() in ('上','下') and ln.lower() not in ('rv_st','rv_esc'):cfg['signs'].append((Point(x,y),txt.strip()))
+            if txt.strip() in ('上','下') and ln.lower() not in ('rv_st','rv_esc'):drawing.signs.append((Point(x,y),txt.strip()))
             tag=radio.labels.get(num) or rv or review_layer(txt)
             if tag:texts.append((tag,x,y,h,a,txt,ln))
             if review_layer(txt)=='RV_EL' and not ln.lower().startswith('rv_'):labels.append(Point(x,y))
@@ -149,10 +162,18 @@ def clean(raw,out,cfg):
         w.writerow(['原图层','类型或块名','初筛去向','数量'])
         for key,v in sorted(audit.items()):w.writerow([*["'"+x if x.startswith(('=','+','-','@')) else x for x in key],v])
     if stat['WARN']:warnings.append('解析异常或外部参照 %s 项，请对照原图复核。'%stat['WARN'])
+
+
+def structure(cfg, window, drawing, draft):
+    lines, unknown, kept = drawing.lines, drawing.unknown, drawing.kept
+    stat, warnings = drawing.stat, drawing.warnings
+    review, texts = draft.curves, draft.texts
+    source, reviewed = drawing.source, drawing.reviewed
+    hatches = drawing.hatches
     guess=not (lines['WALL'] or lines['profile'])
     if guess:warnings.append('高风险：无专用墙层，仅推测 0 层常用厚度双线。需人工复核，禁止直接批量出模。')
     extra=list(recover_walls(lines['WALL'],unknown)) if cfg.get('跨层补墙',True) else []
-    extra_ids=set(map(id,extra))
+    extra_ids=drawing.recovered=set(map(id,extra))
     if extra:
         lines['WALL'].extend(extra)
         lines['zero']=[l for l in lines['zero'] if id(l) not in extra_ids]
@@ -206,29 +227,42 @@ def clean(raw,out,cfg):
         guess=True
         x,y,X,Y=walls.bounds
         texts.append(('RV_CHECK',x,Y+600,300,0,'请先补齐 dm 地面轮廓与洞口','dm'))
-    cfg["center"]=floor.centroid.coords[0] if not floor.is_empty else walls.centroid.coords[0]
-    vertical=transport(lines,labels,extent,cfg,stat,warnings)
+
+    center = (floor if not floor.is_empty else walls).centroid.coords[0]
+    vertical = transport(lines, drawing.labels, extent, cfg, stat, warnings,
+                         center=center, signs=drawing.signs, flights=draft.flights)
+    shapes = dict(WALL=walls, COLUMN=columns, dm=floor, **vertical)
+    return shapes, extent, mode, guess
+
+
+def communications(rows, cfg, window, radio, drawing, draft, extent, floor):
+    lm, dev, lines = cfg['图层映射'], drawing.devices, drawing.lines
+    source, reviewed, extra_ids = drawing.source, drawing.reviewed, drawing.recovered
+    stat, warnings = drawing.stat, drawing.warnings
+    review, texts = draft.curves, draft.texts
     for ln,par,cat,l in source:
         if cat in DEV:
             d=cat
             if (short(ln)==d or lm.get(ln.lower())==d) and len(l.coords)==2 and abs(l.length-200)<.1:
                 (x,y),(u,v)=l.coords
                 dev.append((d,(x+u)/2,(y+v)/2,math.degrees(math.atan2(v-y,u-x)),'设备方向线'))
-    from network_check import encode_ports
-    markers={}
-    cfg['rf_ports']={}
-    cfg['rf_sources']=[tuple(map(float,row[3:5])) for row in rows if row[0]=='P'
-                       and row[2].upper()=='RF_SOURCE' and (window is None or window.covers(Point(*map(float,row[3:5]))))]
+    draft.sources = tuple(tuple(map(float, row[3:5])) for row in rows if row[0]=='P'
+                          and row[2].upper()=='RF_SOURCE'
+                          and (window is None or window.covers(Point(*map(float, row[3:5])))))
+    confirmed = []
     for sym in radio.symbols:
         u,v=mid(sym.loop)
         key=(sym.kind,u,v)
-        markers[key]=sym.marker()
-        cfg['rf_ports'][key]=encode_ports(sym)
-        dev.append((*key,angle(sym.axis),'符号外框 '+sym.label))
-    cfg['markers']=markers
-    cfg['radio_mode']=bool(radio.symbols)
-    cfg['radio_gaps']=radio.gaps
-    cfg['radio_pins']=[pt for sym in radio.symbols for pt,axis,role in sym.ports
+        manual = bool(sym.border & radio.confirmed)
+        meta = encode_ports(sym)
+        if manual:
+            meta = dict(meta or {}, confirmed=True)
+        draft.markers[key] = (sym.marker(), meta)
+        # Manual marks win over nearby inferred geometry and direction lines.
+        dest = confirmed if manual else dev
+        dest.append((*key, angle(sym.axis), '符号外框 '+sym.label))
+    draft.gaps = radio.gaps
+    draft.pins=[pt for sym in radio.symbols for pt,axis,role in sym.ports
                        if pt not in radio.linked_pins and role!='支路口']
     for l in radio.adjusted:
         review.append(('RV_KX_ORIG',l,'KX','端口修正前'))
@@ -237,7 +271,7 @@ def clean(raw,out,cfg):
         warnings.append('通信端口  贯通口 %d  支路口 %d  分配口 %d  待核线端 %d'%(
             pinned['贯通口'],pinned['支路口'],pinned['分配口'],len(radio.gaps)))
     placed=[]
-    for d,x,y,ang,src in dev:
+    for d,x,y,ang,src in [*confirmed, *dev]:
         pt=Point(x,y)
         if d not in cfg['保留设备'] or not extent.covers(pt) or (window is not None and not window.covers(pt)):
             stat['范围外或未启用设备']+=1;continue
@@ -245,21 +279,24 @@ def clean(raw,out,cfg):
         placed.append((d,x,y,ang,src));stat[d]+=1
     if not placed and cfg['保留设备']:warnings.append('通信复核  未匹配目标器件，请查看块名映射。')
     # Confirmed wires and review-only routing are separate.
-    cables=list({g.normalize(l).wkb:l for l in lines['KX'] if not l.is_closed}.values()) if cfg['保留馈线'] else []
+    cables = [l for l in lines['KX'] if not l.is_closed] if cfg['保留馈线'] else []
+    # Coincident circuits still have distinct endpoints. Keep every occurrence.
+    duplicates = len(cables) - len({g.normalize(l).wkb for l in cables})
+    if duplicates:
+        warnings.append(f'通信复核  另有 {duplicates} 条重合 KX，已保留，请区分重线和并行回路。')
     if radio.symbols and cfg['保留馈线']:
         for inferred in radio.cables:
             review.append(('RV_WIRE',inferred,'识别馈线','审核后改至 KX'))
         missing=[]
-        for sym in radio.missing if cfg['保留馈线'] else radio.symbols:
+        for sym in radio.missing:
             if sym.label and not any(sym.loop.distance(Point(l.coords[j]))<30 for l in cables for j in (0,-1)):
                 missing.append(sym.label)
         if missing:
-            texts=[('RV_LINK' if k=='RV_ANT' and txt in missing else k,u,v,h,a,txt,src)
+            texts[:]=[('RV_LINK' if k=='RV_ANT' and txt in missing else k,u,v,h,a,txt,src)
                    for k,u,v,h,a,txt,src in texts]
             warnings.append('通信复核  未找到明确馈线的编号（RV_LINK）  '+'、'.join(sorted(missing)))
         warnings.append('通信识别  '+'  '.join('%s %d'%(k,n) for k,n in sorted(Counter(d[0] for d in placed).items()))+'  KX 路径 %d'%len(cables))
-    from routing import propose
-    propose(rows,radio,[*cables,*radio.cables],extent,window,cfg,review,texts,warnings)
+    propose(rows, radio, [*cables, *radio.cables], extent, window, cfg, draft, warnings)
     for ln,par,cat,l in source:
         if cat=='KX' and l.is_closed:
             review.append(('RV_COM',l,ln,'闭合线路'));reviewed[id(l)]='RV_COM'
@@ -281,6 +318,12 @@ def clean(raw,out,cfg):
     if any(not floor_margin.covers(Point(u,v)) for d,u,v,_,_ in placed):
         warnings.append('部分设备点位在地面范围外，请核对外延通道、图例和地面边界。')
     if stat['柱层未成环线段']:warnings.append('柱层存在未成环线段，未强行生成柱。')
+    return cables, placed
+
+
+def write_audit(out, cfg, drawing, radio, cables, placed):
+    kept, source = drawing.kept, drawing.source
+    reviewed, extra_ids = drawing.reviewed, drawing.recovered
     def key(l):return g.normalize(l).wkb
     keys={key(l) for l in kept}
     wires={key(l) for l in cables}
@@ -291,7 +334,7 @@ def clean(raw,out,cfg):
             k=key(l)
             target='排除';reason='未满足规则'
             if id(l) in extra_ids:target,reason='WALL','跨层配对'
-            elif k in wires and cat in ('KX','?kx','zero'):target,reason='KX','线路识别'
+            elif k in wires and cat=='KX':target,reason='KX','线路识别'
             elif cat in ('zero','WALL') and (k in keys or any(key(LineString([a,b])) in keys for a,b in zip(l.coords,list(l.coords)[1:]))):target,reason='WALL','墙线参与计算'
             elif id(l) in reviewed:target,reason=reviewed[id(l)],'原线审核，建模轮廓另计'
             elif cat in ('dm','STAIR','COLUMN','profile',*DEV):target,reason=cat,'轮廓或符号候选，最终以输出清单为准'
@@ -299,7 +342,7 @@ def clean(raw,out,cfg):
     if cfg.get('_trace'):
         from rf_score import log
         for entry in radio.records:
-            if entry['state']=='自动' and not any(d==entry['kind'] and math.dist((x,y),entry['xy'])<5 for d,x,y,a,desc in placed):
+            if entry['state'] in ('自动','人工确认') and not any(d==entry['kind'] and math.dist((x,y),entry['xy'])<5 for d,x,y,a,desc in placed):
                 entry['state']='范围外或未输出'
         for d,x,y,a,desc in placed:
             if not desc.startswith('符号外框'):
@@ -310,5 +353,3 @@ def clean(raw,out,cfg):
         for wire in cables:
             radio.records.append(dict(state='原图或明确映射',kind='kx',layer='KX',path=list(wire.coords)))
         log(cfg['_trace'],radio.records)
-    cfg=dict(cfg,review=review,texts=texts,wall_lines=kept if not lines['profile'] else [])
-    return export(out,cfg,dict(WALL=walls,COLUMN=columns,dm=floor,**vertical),cables,placed,stat,warnings,mode,guess)

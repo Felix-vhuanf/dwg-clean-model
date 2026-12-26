@@ -1,9 +1,8 @@
 """Electrical evidence uses endpoints. A line crossing a symbol is not a connection."""
 from collections import defaultdict
 import math
-from shapely import Point,STRtree
+from shapely import Point
 from rf_features import topology
-from radio import mid,TRAY
 
 def contacts(scene,c):
     s=c.sym

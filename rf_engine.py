@@ -1,25 +1,54 @@
 """Tie recognition to review, without any DB writes or model generation."""
-from collections import Counter
 import math
 import shapely as g
-from radio import Symbol,mid,unit,vector
+from rf_symbols import RF, decode_symbol, dot, mid, normal, unit, vector
+from layers import DEV
 from rf_features import Scene,Candidate,points,repaired_frames
 from rf_library import rules,active
 from rf_match import semantic,builtin,matches,teach,pin_symbol
 from rf_score import score,record
-from cad_data import metadata
+from cad_data import metadata, review_scopes
 
-def confirmed(scene):
-    for i in sorted(scene.explicit):
-        r=scene.rows[i];k=r[2].lower()
-        if k not in ('tx','oh','gf','jd','rru','dxtx'):continue
-        obj=metadata(r)
-        if not obj or not obj.get('confirmed'):continue
-        pts=[tuple(p) for p in points(r)]
-        if not scene.lines[i].is_ring:raise ValueError('已确认的器件外框损坏')
-        a,b=pts[:2];d=pts[-2]
-        pins=[tuple(o+x*(u-o)+y*(v-o) for o,u,v in zip(a,b,d)) for x,y,role in obj.get('pins',[])]
-        yield pin_symbol(k,g.Polygon(pts),unit(vector(a,b)),{i},set(),pins)
+def restore_confirmed(rows, cfg, window, result):
+    """Read human decisions before, and independently of, candidate recognition."""
+    layers = cfg.get('图层映射', {})
+    blocks = cfg.get('块名映射', {})
+    skipped = set()
+    enabled = cfg.get('保留设备', DEV)
+    for i, (row, review) in enumerate(review_scopes(rows)):
+        if row[0] not in ('B', 'C'):
+            continue
+        kind = row[2].lower()
+        excluded = row[1] in skipped or review is not None or layers.get(kind) == '-'
+        if row[0] == 'B':
+            if excluded or blocks.get(row[4].lower()) == '-':
+                skipped.add(row[3])
+            continue
+        if excluded or kind not in DEV or len(row) < 6 or not row[5]:
+            continue
+        if layers.get(kind, kind) != kind:
+            continue
+        coords = [tuple(map(float, q)) for q in points(row)]
+        line = g.LineString(coords)
+        if window is not None and not window.covers(line):
+            continue
+        meta = metadata(row)
+        if not meta or meta.get('confirmed') is not True:
+            continue
+        result.hidden.add(i)
+        if kind not in enabled:
+            continue
+        if not line.is_ring or coords[0] == coords[1]:
+            raise ValueError(kind + ' 已确认的器件外框损坏')
+        decoded = decode_symbol(kind, coords, meta)
+        # pin_symbol expects the teaching order. CAD stores ports in entity order.
+        order = ('分配入', '分配出') if kind == 'gf' else ('贯通口', '支路口')
+        pins = [p.point for p in sorted(decoded.ports, key=lambda p: order.index(p.role))]
+        symbol = pin_symbol(kind, decoded.loop, unit(vector(*coords[:2])), {i}, set(), pins)
+        result.confirmed.add(i)
+        result.symbols.append(symbol)
+        result.records.append(dict(kind=kind, state='人工确认', xy=list(mid(symbol.loop)), rows=[i]))
+
 
 def classify(rows,cfg,window,strict,result,cache=None):
     scene=Scene(rows,cfg,rules(),window,cache)
@@ -34,7 +63,6 @@ def classify(rows,cfg,window,strict,result,cache=None):
     else:
         # Restrict the second graph on dense sheets to symbol-scale strokes
         # in labelled neighbourhoods, or radio layers, independent of colour.
-        from radio import RF
         likely={i:l for i,l in scene.source.items() if RF.search(rows[i][2])}
         for k,txt,i,axis,ht in scene.labels:
             for j in scene.nearby(axis,6*ht):
@@ -54,7 +82,6 @@ def classify(rows,cfg,window,strict,result,cache=None):
         if scene.exclude.search(name+' '+layers) or any(n.negative and n.ids&c.ids for n in candidates):continue
         pins=[p for p,axis,role in sorted(s.ports,key=lambda pin:pin[2]=='支路口')]
         if s.kind=='gf':
-            from radio import dot,normal
             pins=[p for p,axis,r in sorted(s.ports,key=lambda pin:dot(pin[1],normal(s.axis)))]
         try:t=teach(scene,c.ids,s.kind,pins)
         except ValueError:continue
@@ -64,11 +91,7 @@ def classify(rows,cfg,window,strict,result,cache=None):
         if not c.ids&used:
             candidates.append(c);used.update(c.ids)
     ranked=score(scene,candidates)
-    approved=list(confirmed(scene))
-    result.symbols.extend(approved)
-    for s in approved:
-        result.hidden.update(s.border)
-        result.records.append(dict(kind=s.kind,state='人工确认',xy=list(mid(s.loop)),rows=sorted(s.border)))
+    approved=result.symbols
     accepted=[];occupied=set()
     for c in ranked:
         s=c.sym

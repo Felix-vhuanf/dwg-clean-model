@@ -50,6 +50,7 @@ def process(src,output=None,model=False,check_only=False):
             print('2/3 检查已保存的轮廓、梯段与接线',flush=True)
             print(build_reviewed(raw,tmp,dict(cfg,check_only=True)),flush=True)
             for name in ('清图报告.txt','清图预览.png','设备点位.csv','梯段清单.csv'):
+                if name=='清图预览.png' and not (tmp/name).exists():continue
                 (tmp/name).rename(out/name)
             shutil.rmtree(tmp)
             print('3/3 检查完成，未启动 Max。请查看清图报告.txt。',flush=True)

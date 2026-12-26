@@ -4,45 +4,13 @@ from dataclasses import dataclass,field
 import math,re
 import shapely as g
 from shapely import Point,LineString,Polygon,STRtree
+from rf_symbols import (RF, TRAY, Port, Symbol, angle as angle, antenna_hit, dot, mid,
+                        normal, unit, vector)
+from rf_engine import classify, restore_confirmed
 
 ANT=re.compile(r'^(?:(定向|板状|全向|普通)?天线|ANT|DXTX|TX)[\s._#-]*\d+[A-Z]?$|^(定向|板状)天线$',re.I)
 EXCLUDE=re.compile(r'图框|图例|尺寸|标注|索引|半径|覆盖范围|legend|title|dimension|^rv_',re.I)
-TRAY=re.compile(r'桥架|线槽|cable[ _-]?tray|tx-gx|预埋|钢管',re.I)
-RF=re.compile(r'无线|天线|耦合|功分|公分|分配器|馈线|室分|射频|通信|通讯|antenna|lte|(?:^|[-_ ])(?:tx|dxtx|gf|oh|ant|rf|kx)(?:$|[-_ ])',re.I)
 BUILDING=re.compile(r'wall|column|stair|escalator|楼梯|扶梯|门窗|柱|墙|地面|^dm$|广播|时钟|监控|照明|给排水|消防|电源|电话',re.I)
-
-def vector(a,b):
-    return (b[0]-a[0],b[1]-a[1])
-def dot(a,b):
-    return a[0]*b[0]+a[1]*b[1]
-def normal(a):
-    return (-a[1],a[0])
-def angle(u):
-    return math.degrees(math.atan2(u[1],u[0]))
-def unit(v):
-    d=math.hypot(*v)
-    return (v[0]/d,v[1]/d)
-def mid(p):
-    return tuple(p.centroid.coords[0])
-
-@dataclass
-class Symbol:
-    kind:str
-    loop:object
-    axis:tuple
-    border:set
-    detail:set
-    label:str=''
-    label_id:int=-1
-    ports:list=field(default_factory=list)
-    def marker(self):
-        # Store orientation in vertex order. Moving or rotating the closed outline in CAD
-        # also moves or rotates its orientation in stage 02.
-        pts=list(self.loop.exterior.coords)[:-1]
-        if len(pts)==4:
-            j=max(range(4),key=lambda i:dot(vector(pts[i],pts[(i+1)%4]),self.axis))
-            pts=pts[j:]+pts[:j]
-        return pts
 
 @dataclass
 class Recognition:
@@ -50,6 +18,7 @@ class Recognition:
     proposals:list=field(default_factory=list)
     symbols:list=field(default_factory=list)
     hidden:set=field(default_factory=set)
+    confirmed:set=field(default_factory=set)
     refs:dict=field(default_factory=dict)
     cables:list=field(default_factory=list)
     labels:dict=field(default_factory=dict)
@@ -165,7 +134,7 @@ def identify(segments,labels,radio,allow_plain=False):
                         if p.distance(Point(a))<2:continue
                         outward=unit(vector(b,a))
                         role='分配口' if k=='gf' else '贯通口' if abs(dot(axis,outward))>.98 else '支路口'
-                        sym.ports.append((a,outward,role))
+                        sym.ports.append(Port(a,outward,role))
                 if len(sym.ports)==3:yield sym
             elif allow_plain and re.search('板状|定向|DXTX',text,re.I) and not lines:
                 a,b,c=list(p.exterior.coords)[:3]
@@ -179,11 +148,6 @@ def identify(segments,labels,radio,allow_plain=False):
 
 def style(r):
     return (r[1],r[2].lower(),r[6] if len(r)>6 else '')
-
-def antenna_hit(s,pt):
-    # Free attachment anywhere in the footprint. Only a route endpoint counts.
-    if s.kind not in ('tx','dxtx'):return False
-    return s.loop.distance(Point(pt))<=min(25,.09*math.sqrt(s.loop.area/math.pi))
 
 def port_matches(symbols,a,b,limit):
     # a: last vertex at equipment, b: previous vertex out on the feeder.
@@ -368,8 +332,9 @@ def trace(rows,curves,result,explicit,limit,tap_radius=0):
     result.missing=[s for j,s in enumerate(result.symbols) if s.kind in ('tx','dxtx') and j not in linked]
 
 def detect(rows,cfg,window=None):
-    from layers import DEV,device,short
+    from layers import DEV
     result=Recognition()
+    restore_confirmed(rows,cfg,window,result)
     if not cfg.get('通信符号识别',True):return result
     lm={k.lower() for k in cfg.get('图层映射',{})}
     bm={k.lower() for k in cfg.get('块名映射',{})}
@@ -389,7 +354,8 @@ def detect(rows,cfg,window=None):
                 pt=tuple(map(float,r[3:5]))
                 if window is None or window.covers(Point(pt)):labels[i]=(pt,text,float(r[5]))
             continue
-        if TRAY.search(name) or BUILDING.search(name):continue
+        if name.lower() == 'kx' and not cfg.get('_scan'):continue
+        if i in result.hidden or TRAY.search(name) or BUILDING.search(name):continue
         values=list(map(float,r[4].split()))
         pts=list(zip(values[::2],values[1::2]))
         if len(pts)<2 or len(pts)>240:continue
@@ -427,7 +393,6 @@ def detect(rows,cfg,window=None):
             s.detail={i for i,n in s.detail}-s.border
             found.append(s)
             known.update(ids)
-    from rf_engine import classify
     found=classify(rows,cfg,window,found,result,curves)
     counts=Counter(s.label_id for s in found if s.label_id>=0)
     for s in found:

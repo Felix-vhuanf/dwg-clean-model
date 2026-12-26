@@ -2,9 +2,9 @@
 import math
 from collections import defaultdict
 from shapely import LineString, Point, STRtree
-from radio import antenna_hit, dot, mid, vector
+from rf_symbols import antenna_hit, dot, mid, port_role, vector, encode_ports, decode_symbol
 from trunk import tray_segments, grid, route_graph, shortest
-from network_check import audit, encode_ports, decode_symbol
+from network_check import audit
 
 def as_devices(radio):
     result=[]
@@ -48,10 +48,7 @@ def extend(rows,radio,base,sources,cfg,area, *, trays=None):
     # Ports are represented by their actual line ends, including the two GF outputs.
     for i,s in enumerate(radio.symbols):
         for pt,axis,role in s.ports:
-            if s.kind=='gf' and role=='分配口':
-                side=radio.symbols[i].axis
-                role='分配出' if dot(axis,(-side[1],side[0]))>0 else '分配入'
-            pins[pt]=(i,role,axis)
+            pins[pt]=(i,port_role(s,axis,role),axis)
     for p in radio.gaps:
         if any(any(antenna_hit(s,end) for s in symbols) for l in radio.cables
                if p in (l.coords[0],l.coords[-1]) for end in (l.coords[0],l.coords[-1])):
@@ -161,18 +158,20 @@ def extend(rows,radio,base,sources,cfg,area, *, trays=None):
         if q==b and pins[p][0]==pins[a][0] and pins[p][1]==pins[a][1]=='分配出':
             return False
         return (p==a or q==b) and (p,q)!=(a,b)
+    selected = audit(symbols, base+extra, sources)
     while True:
-        reached,existing_conflicts=audit(symbols,base+extra,sources)
+        reached, existing_conflicts = selected
         ends=STRtree([Point(x) for l in base+extra for x in (l.coords[0],l.coords[-1])])
         free={p for p in pins if attachments[p] and
               len(ends.query(Point(p),predicate='dwithin',distance=2))==(1 if pins[p][1]=='天线尾线' else 0)}
         buffered=[l.buffer(15) for l in base+extra]
         wire_index=STRtree(buffered)
         proposals=[]
-        for p in sorted(free):
+        free = sorted(free)
+        for p in free:
             owner,role,_=pins[p]
             if owner not in reached or role not in ('贯通口','分配出','支路口'):continue
-            for q in sorted(free):
+            for q in free:
                 other,target,_=pins[q]
                 if other in reached or target not in ('分配入','贯通口','天线','天线尾线'):continue
                 if role=='支路口' and not (target.startswith('天线') or (target=='分配入' and other in antenna_splitters)):continue
@@ -183,17 +182,42 @@ def extend(rows,radio,base,sources,cfg,area, *, trays=None):
                 if candidate is None:
                     failed.add((p,q))
                     continue
-                updated,conflicts=audit(symbols,base+extra+[candidate],sources)
-                if len(updated)<=len(reached) or conflicts-existing_conflicts:continue
                 proposals.append((candidate.length,p,q,candidate))
-        if not proposals:break
-        proposals.sort(key=lambda item:item[:3])
-        accepted=None
-        for length,p,q,line in proposals:
-            if any(competing(p,q,a,b) and abs(length-cost)<max(120,length*.04)
-                   for cost,a,b,_ in proposals):continue
-            accepted=line
+        winner = first_valid_route(proposals, competing, symbols, base+extra, sources,
+                                   reached, existing_conflicts)
+        if winner is None:
             break
-        if accepted is None:break
-        extra.append(accepted)
+        line, selected = winner
+        extra.append(line)
     return extra
+
+
+def first_valid_route(proposals, competing, symbols, wires, sources, reached, conflicts):
+    """Audit only contenders. A geometrically close but invalid rival cannot veto a route.
+
+    There is exactly one candidate per ordered port pair in a round. The cache is
+    discarded on acceptance because both occupancy and reachability then change.
+    """
+    checked = {}
+
+    def evaluate(proposal):
+        _, p, q, line = proposal
+        if (p, q) not in checked:
+            result = audit(symbols, [*wires, line], sources)
+            updated, new_conflicts = result
+            valid = len(updated) > len(reached) and not (new_conflicts - conflicts)
+            checked[p, q] = result if valid else None
+        return checked[p, q]
+
+    ordered = sorted(proposals, key=lambda item: item[:3])
+    for candidate in ordered:
+        length, p, q, line = candidate
+        assessment = evaluate(candidate)
+        if assessment is None:
+            continue
+        margin = max(120, length * .04)
+        rivals = (other for other in ordered
+                  if abs(length - other[0]) < margin and competing(p, q, other[1], other[2]))
+        if not any(evaluate(other) is not None for other in rivals):
+            return line, assessment
+    return None

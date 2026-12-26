@@ -1,5 +1,6 @@
 """Single input contract for the CAD bridge. All distances are millimetres."""
 import base64
+from collections import Counter
 import json
 import math
 from layers import DEV
@@ -7,6 +8,20 @@ from layers import DEV
 NUMERIC = {'C':(4,5),'T':(3,7),'P':(3,5),'B':(5,8),'H':(3,7)}
 MIN_FIELDS = {'C':5,'T':8,'P':5,'B':8,'H':7,'WARN':2,'OFF':2,'SKIP':2}
 UNITS = {'Millimeters','Undefined','Unitless'}
+
+def review_scopes(rows):
+    """Bridge emits parents before children. A reference block owns its full subtree."""
+    blocks = {}
+    for row in rows:
+        layer = None
+        if row[0] in ('B', 'C', 'T', 'P', 'H'):
+            layer = blocks.get(row[1])
+            if layer is None and row[2].strip().casefold().startswith('rv_'):
+                layer = row[2].strip()
+            if row[0] == 'B' and layer is not None:
+                blocks[row[3]] = layer
+        yield row, layer
+
 
 def read_rows(path, *, reviewed=False):
     rows=[line.split('\t') for line in path.read_text('utf-8-sig').splitlines()]
@@ -53,10 +68,13 @@ def metadata(row):
                 for a,b,n in obj['spans']:
                     if not (prior<=a<b<=1 and type(n)==int and 1<=n<=2000):raise ValueError
                     prior=b
-        if layer in ('oh','gf') and obj.get('rf')==layer:
-            if len(obj['pins'])!=3:raise ValueError
-            for x,y,role in obj['pins']:
-                if not (-5<x<6 and -5<y<6 and role in ('贯通口','支路口','分配入','分配出')):
+        if layer in ('oh','gf') and ('rf' in obj or 'pins' in obj):
+            if obj.get('rf')!=layer or not isinstance(obj['pins'],list):raise ValueError
+            roles=('分配入','分配出','分配出') if layer=='gf' else ('贯通口','贯通口','支路口')
+            if Counter(role for x,y,role in obj['pins'])!=Counter(roles):raise ValueError
+            if len({(x,y) for x,y,_ in obj['pins']})!=3:raise ValueError
+            for x,y,_ in obj['pins']:
+                if type(x) not in (int,float) or type(y) not in (int,float) or not (-5<x<6 and -5<y<6):
                     raise ValueError
         return obj
     except (TypeError,KeyError,ValueError,OverflowError) as exc:

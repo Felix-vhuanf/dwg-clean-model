@@ -2,9 +2,9 @@
 import math
 import numpy as np
 import shapely as g
-from shapely import LineString, Point, Polygon
-from rf_features import Candidate,training_frame,spoke,frame,topology,style
-from radio import Symbol,mid,normal,unit,vector,dot
+from shapely import LineString, Point
+from rf_features import Candidate,training_frame,spoke,topology,style
+from rf_symbols import Port,Symbol,mid,normal,unit,vector,dot
 
 def teach(scene,ids,kind,ports,negative=False,note=''):
     lines={i:scene.lines[i] for i in sorted(ids) if i in scene.lines}
@@ -60,7 +60,7 @@ def pin_symbol(k,pg,axis,border,detail,pins):
         for j,p in enumerate(pins):
             u=axis if k=='oh' and j<2 else normal(axis)
             sign=-1 if dot(vector(mid(pg),p),u)<0 else 1
-            sym.ports.append((p,tuple(x*sign for x in u),'分配口' if k=='gf' else '贯通口' if j<2 else '支路口'))
+            sym.ports.append(Port(p,tuple(x*sign for x in u),'分配口' if k=='gf' else '贯通口' if j<2 else '支路口'))
     return sym
 
 def matches(scene,templates,skip=frozenset()):

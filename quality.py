@@ -1,58 +1,12 @@
 """Checks shared by the review drawing, preflight and Max export."""
 from collections import Counter
-from pathlib import Path
 import math
-import shapely as g
 from cad_data import read_rows
-from geometry import parts
+from model_data import assess
 from layers import DEV
 
 STRUCTURE={'wall_profile','dm','column','stair','escalator','lt_landing','elevator'}
-TRACKED=STRUCTURE | set(DEV) | {'kx','rf_source','rv_kx_branch','rv_kx_suggest','rv_kx_route','rv_wire','rv_original',*('rv_'+k for k in DEV)}
-
-def assess(shapes,flights,pads):
-    """Only reject invalid geometry. Uncertain design intent stays editable."""
-    flags=[]
-    floor=shapes['dm']
-    if floor.is_empty:
-        return ['地面缺失，请先在 dm 绘制闭合外轮廓和预留洞，再使用 02。']
-    if not floor.is_valid:raise ValueError('dm 无效 '+g.is_valid_reason(floor))
-    islands=parts(floor)
-    if len(islands)>1:
-        flags.append(f'地面分为 {len(islands)} 块，请核对通道是否连续。')
-    voids=g.union_all([shapes['STAIR'],shapes['ESCALATOR'],shapes['ELEVATOR'],*[p for p,_ in pads]],grid_size=.1)
-    support=g.union(floor,voids,grid_size=.1).buffer(100)
-    g.prepare(support)
-    columns=parts(shapes['COLUMN'])
-    outside=[p.centroid for p in columns if not support.covers(p.centroid)]
-    if outside:
-        q=outside[0]
-        flags.append(f'地面外有 {len(outside)}/{len(columns)} 个柱心，首处 X={q.x:.1f} Y={q.y:.1f}，检查漏面或室外柱。')
-    # A hole can be a shaft or courtyard. Report it instead of silently filling it.
-    for island in islands:
-        for ring in island.interiors:
-            hole=g.Polygon(ring)
-            if hole.area>250000 and hole.intersection(voids).area<hole.area*.5:
-                pt=hole.representative_point()
-                flags.append(f'独立洞口 {hole.area/1e6:.2f} ㎡  X={pt.x:.1f} Y={pt.y:.1f}，核对预留洞或旧梯口。')
-    wall=shapes['WALL']
-    ratio=wall.difference(support).area/max(1,wall.area)
-    if ratio>.05:flags.append(f'地面未覆盖约 {ratio:.0%} 的墙体投影，请检查。')
-    if floor.area/max(floor.length,1)<800 and wall.envelope.length>80000:
-        flags.append('地面轮廓狭长或碎片过多，请检查开敞区域。')
-    # Only use individual rings to test the outer boundary, never fill courtyards in the model.
-    shell=g.union_all([g.Polygon(p.exterior) for p in islands]).buffer(2)
-    polys=[f.area() for f in flights]
-    tree=g.STRtree(polys)
-    for i,(f,poly) in enumerate(zip(flights,polys)):
-        if shell.intersection(poly).area<.2*poly.area:
-            flags.append(f'{f.code} 大部分位于地面外，复核外延通道和梯口。')
-        for j in tree.query(poly):
-            if j>=i:continue
-            ratio=poly.intersection(polys[j]).area/min(poly.area,polys[j].area)
-            if ratio>.95:raise ValueError(f'{f.code} 与 {flights[j].code} 梯段几乎完全重叠，请检查重复图元。')
-            if ratio>.01:flags.append(f'{f.code} 与 {flights[j].code} 梯段重叠 {ratio:.1%}，请核对。')
-    return flags
+TRACKED=STRUCTURE | set(DEV) | {'kx','rf_source','rv_source','rv_kx_branch','rv_kx_suggest','rv_kx_route','rv_wire','rv_original',*('rv_'+k for k in DEV)}
 
 def _key(layer,mode,values,meta):
     pts=list(zip(values[::2],values[1::2]))
@@ -68,7 +22,7 @@ def compare_dwg(dat,raw):
     for line in dat.read_text('ascii').splitlines():
         body,_,meta=line.partition('|')
         fields=body.split()
-        if fields[0].lower() in TRACKED:
+        if fields[0].lower() in TRACKED and fields[1]!='T':
             expected[_key(fields[0],fields[1],list(map(float,fields[2:])),meta)]+=1
     for row in read_rows(raw,reviewed=True)[1:-1]:
         if row[0] not in ('C','P') or row[2].lower() not in TRACKED:continue
@@ -93,7 +47,15 @@ def verify_max(out):
     lines=(out/'模型回读.txt').read_text('utf-8-sig').splitlines()
     if not lines or not lines[-1].startswith('PASS '):
         raise RuntimeError('Max 已写出，但未通过重开检查，请查看模型回读.txt。')
-    expected_area,expected_height,wire_count=map(float,(out/'建模校验.txt').read_text('ascii').split())
+    expected = (out/'建模校验.txt').read_text('ascii').split()
+    if len(expected) not in (3, 4):
+        raise RuntimeError('建模校验数据不完整。')
+    expected_area, expected_height, wire_count = map(float, expected[:3])
+    # Older preflight files have only the first three numbers.
+    if len(expected) == 4:
+        result = lines[-1].split()
+        if len(result) != 2 or not result[1].isdigit() or int(result[1]) != int(expected[3]):
+            raise RuntimeError(f'Max 对象总数与建模清单不一致，预期 {expected[3]}，回读 {lines[-1]}。')
     proof=next((x.split() for x in lines if x.startswith('FLOOR ')),None)
     if proof is None:raise RuntimeError('缺少地面实测记录。')
     area,height,paths=map(float,proof[1:])

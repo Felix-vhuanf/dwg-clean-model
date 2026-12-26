@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import shapely as g
 from shapely import Point, LineString, Polygon, STRtree
-from radio import mid, normal, unit, vector, dot, TRAY
-from layers import device,layer as category
+from rf_symbols import mid, normal, unit, vector, dot, TRAY
+from layers import layer as category
 
 @dataclass
 class Frame:
@@ -198,7 +198,10 @@ class Scene:
             # Architectural ownership is established before spatial association.
             # An adjacent telecom label may never reclassify an existing wall or slab.
             if category(layer) in ('WALL','profile','dm','COLUMN','STAIR','ESCALATOR','ELEVATOR'):continue
-            if r[5:6] and r[5] and layer.lower() in (*self.patterns,'stair','escalator','lt_landing'):
+            if layer.lower() == 'kx' and not cfg.get('_scan'):
+                # A formal circuit can support a contact but cannot become a symbol stroke.
+                self.explicit.add(i)
+            elif r[5:6] and r[5] and layer.lower() in (*self.patterns,'stair','escalator','lt_landing'):
                 self.explicit.add(i)
             self.lines[i]=line
             if parent!='0':self.blocks[parent].add(i)

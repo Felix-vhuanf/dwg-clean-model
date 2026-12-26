@@ -6,7 +6,7 @@ import math
 import re
 
 from shapely import LineString, Point, STRtree, normalize
-from radio import dot, normal, unit, vector, antenna_hit, mid
+from rf_symbols import dot, normal, unit, vector, antenna_hit, mid
 
 TRAY_NAME = re.compile(r'桥架|线槽|cable[ _-]?tray|^tx-gx$', re.I)
 EXCLUDED = re.compile(r'图框|图例|标注|尺寸|legend|title|^rv_', re.I)

@@ -1,7 +1,9 @@
 """Stage 02. Only geometry in the selected, edited drawing is authoritative."""
 import math
+import re
+import zlib
 from typing import NamedTuple
-from cad_data import metadata, read_rows, settings
+from cad_data import metadata, read_rows, review_scopes, settings
 from collections import Counter,defaultdict
 import shapely as g
 from layers import DEV
@@ -60,14 +62,26 @@ class ApprovedPlan(NamedTuple):
     stats:Counter
     warnings:list
 
+def manual_code(row, line):
+    """Use the CAD handle where unique, otherwise a canonical footprint identity."""
+    prefix = 'LTM' if row[2].lower() == 'stair' else 'FTM'
+    # The bridge only supplies the outer handle for children of an INSERT.
+    handle = row[9].strip().upper() if len(row) > 9 else ''
+    if row[1] == '0' and re.fullmatch('[0-9A-F]+', handle):
+        return prefix + '-H' + handle
+    key = g.normalize(g.set_precision(g.Polygon(line), .1)).wkb
+    return f'{prefix}-G{zlib.crc32(key):08X}'
+
+
 def read_approved(raw, *, allow_missing_floor=False, connections=None):
     rows=read_rows(raw,reviewed=True)
-    from network_check import decode_symbol,report
+    from network_check import FeederNetwork, report
+    from rf_symbols import Symbol, decode_symbol
     symbols=[];indices=[]
     sources=[]
     shapes=defaultdict(list)
     flights=[];pads=[];devices=[];wires=[];skip=set();stat=Counter();warnings=[]
-    for row in rows[1:]:
+    for row, review in review_scopes(rows[1:]):
         tag=row[0]
         if tag=='END':break
         if tag in ('OFF','WARN','SKIP'):
@@ -76,7 +90,7 @@ def read_approved(raw, *, allow_missing_floor=False, connections=None):
                 raise ValueError('建模层存在关闭、冻结或无法读取的对象，请先检查 '+' '.join(row))
             continue
         parent,k=row[1],row[2].strip().lower()
-        if parent in skip or k.startswith('rv_'):
+        if parent in skip or review is not None:
             if tag=='B':skip.add(row[3])
             stat['未参与建模的审核图元']+=1
             continue
@@ -108,7 +122,7 @@ def read_approved(raw, *, allow_missing_floor=False, connections=None):
                 pads.append((g.Polygon(l),meta['id']))
             else:
                 f=rectangle(k.upper(),pts[:-1],meta)
-                if not f.code:f.code=('LT' if k=='stair' else 'FT')+'M%02d'%(1+len(flights))
+                if not f.code:f.code=manual_code(row,l)
                 default_spans(f)
                 flights.append(f)
         elif is_wire(k):wires.append(l)
@@ -145,8 +159,6 @@ def read_approved(raw, *, allow_missing_floor=False, connections=None):
         raise ValueError('折返楼梯缺少对应梯段，请检查 LT_LANDING 和 STAIR。')
     for kind in ['STAIR','ESCALATOR']:
         areas[kind]=merged([f.area() for f in flights if f.kind==kind])
-    from network_check import drops_for
-    from radio import Symbol
     # A point, direction line or block carries its insertion position only.
     manual=0
     marked=set(indices)
@@ -155,11 +167,13 @@ def read_approved(raw, *, allow_missing_floor=False, connections=None):
             indices.append(i)
             symbols.append(Symbol(kind,g.Point(x,y).buffer(2),(1,0),set(),set()))
             manual+=1
-    drops=drops_for(symbols,indices,wires,warnings)
+    network = FeederNetwork(symbols, wires)
+    drops = network.drops(indices, warnings)
     if connections is not None:connections.update(drops)
     warnings.append(f'天线下弯  {len(drops)} 处，按审核 KX 唯一端点计算。')
     if manual:warnings.append(f'{manual} 个天线没有闭合外框，按标记中心 2 mm 匹配端点。')
-    warnings.extend(report(symbols,wires,sources))
+    assessment = network.audit(sources) if sources else None
+    warnings.extend(report(symbols,wires,sources,assessment=assessment))
     extra=sum(d[0] in ('tx','oh','gf','dxtx') for d in devices)-len(symbols)
     if extra:warnings.append(f'另有 {extra} 个独立点、块或方向线需人工核查接线。')
     return ApprovedPlan(areas,flights,pads,wires,devices,stat,warnings)
@@ -168,5 +182,17 @@ def build_reviewed(raw,out,cfg):
     cfg=settings(cfg)
     drops={}
     shapes,flights,pads,cables,placed,stat,warnings=read_approved(raw,connections=drops)
-    return export(out,dict(cfg,reviewed=True,flights=flights,pads=pads,drops=drops),
-                  shapes,cables,placed,stat,warnings,'审核底图 dm',False)
+    ids = {f.code for f in flights}
+    for code in cfg.get('梯段调整', {}):
+        if code in ids or not re.fullmatch(r'(?:LT|FT)M(?:[0-9]+|-[HG][0-9A-F]+)', code):
+            continue
+        current = []
+        for flight in flights:
+            if flight.code.startswith(code[:3] + '-'):
+                center = flight.area().centroid
+                current.append(f'{flight.code} (X={center.x:.1f}, Y={center.y:.1f})')
+        if current:
+            raise ValueError(f'手绘梯段 {code} 无法安全匹配。请按审核图中心坐标复核新编号 '
+                             + '、'.join(sorted(current)) + '，再更改设置.json 中的梯段调整。')
+    return export(out,cfg,shapes,cables,placed,stat,warnings,'审核底图 dm',False,
+                  flights=flights,pads=pads,drops=drops)
